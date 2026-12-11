@@ -17,3 +17,9 @@
 # Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 from smpplib import client, command, exceptions, pdu, smpp
+from smpplib.exceptions import (  # noqa: F401
+    OptionalParameterError,
+    OptionalParamError,
+    OptionalParameterParseError,
+    InvalidOptionalParameterError,
+)

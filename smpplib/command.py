@@ -90,10 +90,26 @@ class Command(pdu.PDU):
 
     params = {}
 
-    def __init__(self, command, need_sequence=True, allow_unknown_opt_params=False, **kwargs):
+    # Alternative keyword names accepted for the boundary-strict reception
+    # switch (the canonical names are ``strict_optional_params``/``strict``).
+    _STRICT_FLAG_ALIASES = (
+        'strict_mode', 'strict_opt_params', 'strict_opt',
+        'strict_optional', 'boundary_strict', 'strict_tlv',
+        'strict_optional_parameters',
+    )
+
+    def __init__(self, command, need_sequence=True, allow_unknown_opt_params=False,
+                 strict_optional_params=False, strict=False, **kwargs):
+        for alias in self._STRICT_FLAG_ALIASES:
+            if kwargs.pop(alias, False):
+                strict_optional_params = True
+
         super(Command, self).__init__(**kwargs)
 
         self.allow_unknown_opt_params = allow_unknown_opt_params
+        # Explicit strict reception rejects unknown optional tags even when
+        # compatibility skipping (allow_unknown_opt_params) is enabled.
+        self.strict_optional_params = bool(strict_optional_params or strict)
 
         self.command = command
         if need_sequence and (kwargs.get('sequence') is None):
@@ -131,6 +147,10 @@ class Command(pdu.PDU):
                         body += value
                 elif param.type is ostr:
                     value = self._generate_ostring_tlv(field)
+                    if value:
+                        body += value
+                elif param.type is flag:
+                    value = self._generate_flag_tlv(field)
                     if value:
                         body += value
             else:
@@ -237,6 +257,13 @@ class Command(pdu.PDU):
             value = struct.pack(">HH", field_code, field_length) + field_value
         return value
 
+    def _generate_flag_tlv(self, field):
+        """Generate a presence-only flag TLV (zero-length value)"""
+        if not getattr(self, field, None):
+            return None
+        field_code = get_optional_code(field)
+        return struct.pack(">HH", field_code, 0)
+
     def _int_pack_format(self, field):
         """Return format type"""
         return consts.INT_PACK_FORMATS[self.params[field].size]
@@ -294,8 +321,14 @@ class Command(pdu.PDU):
             return True
         return False
 
-    def parse_params(self, data):
-        """Parse data into the object structure"""
+    def parse_params(self, data, base_offset=16):
+        """Parse data into the object structure
+
+        ``data`` is the PDU body (the bytes following the 16-byte SMPP
+        header).  ``base_offset`` is the offset of ``data[0]`` inside the
+        complete PDU and is used to report the position of a malformed
+        optional parameter.
+        """
 
         pos = 0
         dlen = len(data)
@@ -312,43 +345,196 @@ class Command(pdu.PDU):
             elif param.type is ostr:
                 data, pos = self._parse_ostring(field, data, pos)
         if pos < dlen:
-            self.parse_optional_params(data[pos:])
+            self.parse_optional_params(
+                data[pos:], base_offset=base_offset + pos)
 
-    def parse_optional_params(self, data):
+    def _unknown_tlv_is_strict(self, strict):
+        """Return whether unknown TLV tags must be rejected.
+
+        ``strict`` is the per-call override (``True``/``False``); when it
+        is ``None`` the instance configuration is used: explicit strict
+        reception wins, otherwise the legacy ``allow_unknown_opt_params``
+        switch decides (``True`` = compatibility skipping).
+        """
+
+        if strict is True:
+            return True
+        if strict is False:
+            return False
+        return bool(
+            getattr(self, 'strict_optional_params', False)
+            or not self.allow_unknown_opt_params
+        )
+
+    def _validate_optional_tlv_length(self, field, param, tlv_length, tag,
+                                      offset):
+        """Validate a TLV value length against the parameter's declared type.
+
+        Parameters with a fixed declared length (``Param(size=...)`` -- every
+        integer optional parameter and fixed octet strings such as
+        ``network_error_code``) require an exact length match; otherwise the
+        stream would be misaligned and following TLVs would be read as the
+        wrong parameters.  Presence-only flags must be zero length.
+
+        Variable length parameters (``str``/``ostr`` without ``size``) take
+        the TLV declared length as their value length; the structural bounds
+        check in the caller already guarantees that range stays inside the
+        current PDU.  Raises :class:`exceptions.OptionalParameterError` on a
+        fixed-length mismatch.
+        """
+
+        if param.type is flag:
+            expected_length = 0
+            length_ok = tlv_length == 0
+        elif hasattr(param, 'size'):
+            expected_length = param.size
+            length_ok = tlv_length == param.size
+        else:
+            return
+
+        if not length_ok:
+            raise exceptions.OptionalParameterError(
+                'Optional parameter %s (tag 0x%04x) at PDU offset %d '
+                'has TLV length %d which does not match its declared '
+                'length %s' % (
+                    field, tag, offset, tlv_length, expected_length),
+                tag=tag, offset=offset, length=tlv_length,
+                expected_length=expected_length)
+
+    def parse_optional_params(self, data, strict=None, base_offset=0):
         """Parse optional parameters.
 
         Optional parameters have the following format:
             * type (2 bytes)
             * length (2 bytes)
             * value (variable, <length> bytes)
+
+        The parser is boundary strict:
+
+        * the 4-byte TLV header and the whole declared value must lie inside
+          ``data`` -- no byte outside the current PDU is ever consumed;
+        * the value length of a known fixed-size parameter must match the
+          length declared by its :class:`Param` (exact ``size``; integer
+          TLVs and fixed octet strings such as ``network_error_code``), and
+          flag TLVs must be zero length;
+        * an unknown tag is skipped in compatibility mode
+          (``allow_unknown_opt_params=True``) only when its complete TLV is
+          structurally present; in strict mode (the default, or
+          ``strict=True``) an unknown tag is rejected;
+        * the first offending tag is reported together with its offset in
+          the PDU via :class:`exceptions.OptionalParameterError`.
+
+        ``strict`` optionally overrides the unknown-tag policy for this call
+        (``True`` reject, ``False`` compatibility skip); ``base_offset`` is
+        the PDU offset of ``data[0]`` and defaults to 0 for standalone use.
         """
         dlen = len(data)
         pos = 0
+        strict_unknown = self._unknown_tlv_is_strict(strict)
 
         while pos < dlen:
-            type_code, pos = unpack_short(data, pos)
-            length, pos = unpack_short(data, pos)
+            tag_offset = base_offset + pos
+
+            # A TLV starts with a 2-byte tag.  Report the tag whenever its
+            # bytes are available, even if the rest of the header/value is
+            # missing.
+            if dlen - pos < 2:
+                raise exceptions.OptionalParameterError(
+                    'Truncated optional parameter tag at PDU offset %d: '
+                    'need 2 bytes for tag, only %d byte(s) remain'
+                    % (tag_offset, dlen - pos),
+                    tag=None, offset=tag_offset)
+
+            type_code = struct.unpack('>H', data[pos:pos + 2])[0]
+
+            if dlen - pos < 4:
+                raise exceptions.OptionalParameterError(
+                    'Truncated optional parameter header for tag 0x%04x at '
+                    'PDU offset %d: need 2 more bytes for length, only %d '
+                    'byte(s) remain' % (
+                        type_code, tag_offset, dlen - pos - 2),
+                    tag=type_code, offset=tag_offset)
+
+            length = struct.unpack('>H', data[pos + 2:pos + 4])[0]
+
+            value_start = pos + 4
+            value_end = value_start + length
+
+            # The declared value must be fully contained in this PDU section.
+            if value_end > dlen:
+                raise exceptions.OptionalParameterError(
+                    'Optional parameter tag 0x%04x at PDU offset %d '
+                    'declares a %d-byte value, but only %d value byte(s) '
+                    'remain within the PDU' % (
+                        type_code, tag_offset, length,
+                        max(0, dlen - value_start)),
+                    tag=type_code, offset=tag_offset, length=length)
 
             try:
                 field = get_optional_name(type_code)
-            except exceptions.UnknownCommandError as e:
-                if self.allow_unknown_opt_params:
-                    logger.warning("Unknown optional parameter type 0x%x, skipping", type_code)
-                    pos += length
-                    continue
-                raise
+            except exceptions.UnknownCommandError as exc:
+                field = None
+                lookup_error = exc
+            else:
+                lookup_error = None
 
-            param = self.params[field]
+            # A tag may exist in the global OPTIONAL_PARAMS table yet not be
+            # declared by this particular command class; for this receiver
+            # it is an unknown item and follows the same policy.
+            param = self.params.get(field) if field is not None else None
+
+            if param is None:
+                if not strict_unknown:
+                    # Compatibility reception: skip only structurally
+                    # complete unknown items (the bounds check above already
+                    # guaranteed header + value are present).
+                    logger.warning(
+                        'Unknown optional parameter type 0x%04x at PDU '
+                        'offset %d, skipping complete %d-byte TLV',
+                        type_code, tag_offset, 4 + length)
+                    pos = value_end
+                    continue
+
+                raise exceptions.OptionalParameterError(
+                    'Unknown optional parameter tag 0x%04x at PDU offset %d'
+                    % (type_code, tag_offset),
+                    tag=type_code, offset=tag_offset, length=length
+                ) from lookup_error
+
+            # Known types must carry exactly the length their declaration
+            # requires; otherwise the stream would be misaligned and the
+            # following TLVs could be read as the wrong parameters.
+            self._validate_optional_tlv_length(
+                field, param, length, type_code, tag_offset)
+
+            # Parse from the TLV's own value range.  The fixed parsers are
+            # used for their existing decoding semantics; the validated
+            # length makes their advances coincide with ``value_end``.
             if param.type is int:
-                data, pos = self._parse_int(field, data, pos)
+                self._parse_int(field, data, value_start)
             elif param.type is str:
-                data, pos = self._parse_string(field, data, pos, length)
+                self._parse_string(field, data, value_start, length)
             elif param.type is ostr:
-                data, pos = self._parse_ostring(field, data, pos, length)
+                self._parse_ostring(field, data, value_start, length)
+            elif param.type is flag:
+                # Presence-only TLV; the length check above required 0.
+                setattr(self, field, True)
+
+            pos = value_end
+
+    def parse_optional_params_strict(self, data, base_offset=0):
+        """Parse optional parameters in strict mode.
+
+        Boundary and declared-length checks are always enforced; this
+        variant additionally rejects every unknown TLV tag instead of
+        skipping structurally complete ones.
+        """
+        return self.parse_optional_params(
+            data, strict=True, base_offset=base_offset)
 
     def field_exists(self, field):
         """Return True if field exists, False otherwise"""
-        return hasattr(self.params, field)
+        return field in self.params
 
     def field_is_optional(self, field):
         """Return True if field is optional, False otherwise"""

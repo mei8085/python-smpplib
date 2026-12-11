@@ -123,6 +123,13 @@ class PDU(object):
         self.status = chunks[2]
         self.sequence = chunks[3]
 
+        # The command_length in the header is authoritative: never hand
+        # bytes that belong to a following PDU (or any trailing data) to the
+        # parameter parsers.  When the buffer is shorter than declared the
+        # parsers' own boundary checks report the truncation.
+        if self.length and len(data) > self.length:
+            data = data[:self.length]
+
         if len(data) > 16:
             self.parse_params(data[16:])
 

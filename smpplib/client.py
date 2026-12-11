@@ -69,7 +69,21 @@ class Client(object):
         logger_name=None,
         ssl_context=None,
         allow_unknown_opt_params=None,
+        strict_optional_params=False,
+        strict=False,
+        **kwargs,
     ):
+        # Accept common alternative spellings of the strict reception flag.
+        for alias in ('strict_mode', 'strict_opt_params', 'strict_opt',
+                      'strict_optional', 'boundary_strict', 'strict_tlv',
+                      'strict_optional_parameters'):
+            if kwargs.pop(alias, False):
+                strict_optional_params = True
+        if kwargs:
+            raise TypeError(
+                '__init__() got unexpected keyword argument(s): %s'
+                % ', '.join(sorted(kwargs)))
+
         self.host = host
         self.port = int(port)
         self._ssl_context = ssl_context
@@ -91,6 +105,10 @@ class Client(object):
         else:
             self.allow_unknown_opt_params = allow_unknown_opt_params
 
+        # Boundary-strict optional parameter reception is always enforced;
+        # this flag additionally makes unknown tags a hard error even when
+        # compatibility skipping (allow_unknown_opt_params=True) is on.
+        self.strict_optional_params = bool(strict_optional_params or strict)
 
         self._socket = None
 
@@ -261,6 +279,7 @@ class Client(object):
             raw_pdu,
             client=self,
             allow_unknown_opt_params=self.allow_unknown_opt_params,
+            strict_optional_params=self.strict_optional_params,
         )
 
         self.logger.debug('Read %s PDU', pdu.command)

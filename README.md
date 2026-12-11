@@ -79,3 +79,50 @@ generator = mymodule.PersistentSequenceGenerator()
 client = smpplib.client.Client('example.com', SOMEPORTNUMBER, sequence_generator=generator)
 ...
 ```
+
+Optional (TLV) parameters
+------------------------
+
+Optional parameters are parsed as tag/length/value triplets with strict
+boundaries.  The parser never reads past the end of the PDU declared in the
+16-byte header, and a known fixed-size parameter (for example an integer TLV
+such as `source_port`, declared with `size=2`, or the 3-byte
+`network_error_code`) must carry exactly the length declared by its
+`Param`; a zero-length `flag` TLV (such as `alert_on_message_delivery`) is
+accepted as a presence indicator.  When a PDU is corrupted the parser
+raises `smpplib.exceptions.OptionalParameterError` for the **first**
+offending TLV, exposing:
+
+* `tag` -- the TLV tag code (an `int`, or `None` if even the tag bytes were
+  truncated);
+* `offset` (also available as `position`) -- the zero-based offset of the tag
+  inside the complete PDU;
+* `length` -- the TLV declared value length;
+* `expected_length` -- the length required by the parameter declaration.
+
+Two reception policies are available for unknown tags:
+
+* **Strict reception (default).** Unknown tags are rejected with
+  `OptionalParameterError` (which is also an `UnknownCommandError` for
+  backwards compatibility).  Pass `strict_optional_params=True` (or
+  `strict=True`) to force this policy even when compatibility skipping is
+  enabled.
+* **Compatibility reception.** Construct the client (or the command/`parse_pdu`
+  call) with `allow_unknown_opt_params=True`.  Unknown TLVs are skipped, but
+  only when their 4-byte header and their whole declared value are present
+  inside the PDU; a truncated or out-of-bounds unknown TLV still raises
+  `OptionalParameterError`.  Known TLVs and the boundary/length checks behave
+  identically in both modes, so legal parameters following a skipped unknown
+  TLV keep their correct values.
+
+```python
+from smpplib import exceptions, smpp
+
+try:
+    pdu = smpp.parse_pdu(raw_pdu)  # strict boundary checking by default
+except exceptions.OptionalParameterError as err:
+    print('bad tag 0x%04x at PDU offset %d' % (err.tag, err.offset))
+
+# Compatibility mode: skip structurally complete vendor/unknown TLVs.
+pdu = smpp.parse_pdu(raw_pdu, allow_unknown_opt_params=True)
+```
