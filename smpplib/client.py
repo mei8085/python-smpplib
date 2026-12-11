@@ -60,6 +60,11 @@ class Client(object):
     _ssl_context = None
     sequence_generator = None
 
+    # Maximum number of bytes requested from the socket in one recv() call.
+    # Reads are chunked and accumulated in _recv_buffer so that a timeout in
+    # the middle of a PDU never discards bytes already received.
+    RECV_CHUNK_SIZE = 65536
+
     def __init__(
         self,
         host,
@@ -69,6 +74,7 @@ class Client(object):
         logger_name=None,
         ssl_context=None,
         allow_unknown_opt_params=None,
+        max_pdu_length=consts.SMPP_MAX_PDU_LENGTH,
     ):
         self.host = host
         self.port = int(port)
@@ -78,6 +84,7 @@ class Client(object):
         if sequence_generator is None:
             sequence_generator = SimpleSequenceGenerator()
         self.sequence_generator = sequence_generator
+        self.max_pdu_length = max_pdu_length
 
         if allow_unknown_opt_params is None:
             warnings.warn(
@@ -91,8 +98,14 @@ class Client(object):
         else:
             self.allow_unknown_opt_params = allow_unknown_opt_params
 
-
         self._socket = None
+
+        # Bytes of the PDU currently being received (including the bytes of
+        # its fixed header).  It persists across read_pdu() calls so that a
+        # recoverable socket timeout does not lose the progress of the PDU
+        # in progress.  Leftover bytes after a complete frame belong to the
+        # next, coalesced PDU and stay buffered as well.
+        self._recv_buffer = b""
 
     def __enter__(self):
         return self
@@ -135,6 +148,9 @@ class Client(object):
 
         self.logger.info('Connecting to %s:%s...', self.host, self.port)
 
+        # A new connection starts with no partially received PDU.
+        self._recv_buffer = b""
+
         try:
             if self._socket is None:
                 self._socket = self._create_socket()
@@ -152,6 +168,7 @@ class Client(object):
         if self._socket is not None:
             self._socket.close()
             self._socket = None
+        self._recv_buffer = b""
         self.state = consts.SMPP_CLIENT_STATE_CLOSED
 
     def _bind(self, command_name, **kwargs):
@@ -240,20 +257,95 @@ class Client(object):
             parts.append(part)
         return b"".join(parts)
 
+    def _validate_pdu_length(self, length):
+        """Validate the command_length field of a received PDU header."""
+        if length < consts.SMPP_MIN_PDU_LENGTH:
+            raise exceptions.PDUError(
+                'Invalid PDU length %d: a PDU must be at least %d bytes '
+                '(fixed header)' % (length, consts.SMPP_MIN_PDU_LENGTH))
+        if length > self.max_pdu_length:
+            raise exceptions.PDUError(
+                'Invalid PDU length %d: exceeds the maximum allowed PDU '
+                'length of %d bytes' % (length, self.max_pdu_length))
+
+    def _extract_buffered_frame(self):
+        """
+        Return one complete raw PDU frame from ``self._recv_buffer``.
+
+        Returns ``None`` when the buffer does not yet contain a full frame.
+        A complete frame is removed from the buffer; any bytes left behind
+        belong to the next (possibly coalesced) PDU.
+        """
+        buffer = self._recv_buffer
+
+        if len(buffer) < 4:
+            return None
+
+        length = struct.unpack('>L', buffer[:4])[0]
+        self._validate_pdu_length(length)
+
+        if len(buffer) < length:
+            return None
+
+        frame = buffer[:length]
+        self._recv_buffer = buffer[length:]
+        return frame
+
+    def _recv_more(self):
+        """
+        Read one chunk from the socket and append it to the receive buffer.
+
+        ``socket.timeout`` is allowed to propagate: it is a recoverable
+        condition and the partial frame stays in ``self._recv_buffer``, so
+        the next read continues the same PDU.  A clean EOF with a partial
+        frame buffered is a fatal truncation.
+        """
+        try:
+            chunk = self._socket.recv(self.RECV_CHUNK_SIZE)
+        except socket.timeout:
+            raise
+        except socket.error as e:
+            self.logger.warning(e)
+            raise exceptions.ConnectionError()
+
+        if not chunk:
+            if self._recv_buffer:
+                buffered = len(self._recv_buffer)
+                if buffered >= 4:
+                    length = struct.unpack('>L', self._recv_buffer[:4])[0]
+                    detail = 'PDU declares %d bytes, only %d were received' % (
+                        length, buffered)
+                else:
+                    detail = 'only %d byte(s) of the PDU header were received' % buffered
+                raise exceptions.IncompletePDUError(
+                    'Connection closed before the PDU was complete: %s' % detail)
+            raise exceptions.ConnectionError('Connection closed by the peer')
+
+        self._recv_buffer += chunk
+
+    def _read_pdu_frame(self):
+        """Return the next complete raw PDU frame, resuming across timeouts."""
+        while True:
+            frame = self._extract_buffered_frame()
+            if frame is not None:
+                return frame
+            self._recv_more()
+
     def read_pdu(self):
-        """Read PDU from the SMSC"""
+        """Read PDU from the SMSC
+
+        Framing is driven by a persistent receive buffer: if a socket
+        timeout (or any other interruption) happens while the current PDU is
+        only partially received, the bytes already read are retained and the
+        next call to ``read_pdu`` finishes the *same* PDU instead of
+        re-interpreting its tail as a new command.  When the connection ends
+        before the PDU is complete,
+        :class:`smpplib.exceptions.IncompletePDUError` is raised.
+        """
 
         self.logger.debug('Waiting for PDU...')
 
-        raw_len = self._recv_exact(4)
-
-        try:
-            length = struct.unpack('>L', raw_len)[0]
-        except struct.error:
-            self.logger.warning('Receive broken pdu... %s', repr(raw_len))
-            raise exceptions.PDUError('Broken PDU')
-
-        raw_pdu = raw_len + self._recv_exact(length - 4)
+        raw_pdu = self._read_pdu_frame()
 
         self.logger.debug('<<%s (%d bytes)', binascii.b2a_hex(raw_pdu), len(raw_pdu))
 
@@ -269,6 +361,8 @@ class Client(object):
             return pdu
 
         elif pdu.command in consts.STATE_SETTERS:
+            # Only a fully received and parsed PDU can advance the binding
+            # state; a PDU still in the receive buffer never reaches here.
             self.state = consts.STATE_SETTERS[pdu.command]
 
         return pdu
@@ -303,7 +397,7 @@ class Client(object):
     def set_message_sent_handler(self, func):
         """Set new function to handle message sent event"""
         self.message_sent_handler = func
-        
+
     def set_query_resp_handler(self, func):
         """Set new function to handle query resp event"""
         self.query_resp_handler = func
@@ -385,9 +479,13 @@ class Client(object):
     def poll(self, ignore_error_codes=None, auto_send_enquire_link=True):
         """Act on available PDUs and return"""
         while True:
-            readable, _writable, _exceptional = select.select([self._socket], [], [], 0)
-            if not readable:
-                break
+            # Bytes of one or more PDUs may already be held in the receive
+            # buffer (e.g. several PDUs coalesced by a single recv); process
+            # those before asking select() about the socket.
+            if not self._recv_buffer:
+                readable, _writable, _exceptional = select.select([self._socket], [], [], 0)
+                if not readable:
+                    break
             self.read_once(ignore_error_codes, auto_send_enquire_link)
 
     def listen(self, ignore_error_codes=None, auto_send_enquire_link=True):

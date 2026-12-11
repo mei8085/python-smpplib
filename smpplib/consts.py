@@ -126,6 +126,17 @@ SMPP_CLIENT_STATE_BOUND_TX = 2
 SMPP_CLIENT_STATE_BOUND_RX = 3
 SMPP_CLIENT_STATE_BOUND_TRX = 4
 
+# Every SMPP PDU starts with a 16-byte fixed header
+# (command_length, command_id, command_status, sequence_number).
+SMPP_MIN_PDU_LENGTH = 16
+
+# Upper bound on the command_length field accepted while receiving.  The
+# field is a 32-bit unsigned integer; without a bound a corrupt or malicious
+# length could make the receiver accumulate an unbounded amount of data
+# (or ask the socket for a multi-gigabyte read).  Legitimate SMPP PDUs are
+# far smaller; the limit is configurable per Client.
+SMPP_MAX_PDU_LENGTH = 1024 * 1024  # 1 MiB
+
 
 # TON (Type Of Number) values.
 SMPP_TON_UNK = 0x00
