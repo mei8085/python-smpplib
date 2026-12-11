@@ -79,3 +79,54 @@ generator = mymodule.PersistentSequenceGenerator()
 client = smpplib.client.Client('example.com', SOMEPORTNUMBER, sequence_generator=generator)
 ...
 ```
+
+Inbound message reassembly
+---------------------------
+
+Long inbound SMS are split by the SMSC into several `deliver_sm` PDUs carrying
+a User Data Header (UDH). By default each PDU is handed to the
+`message_received_handler` independently, as in previous versions. Pass
+`inbound_reassembly=True` to the `Client` to buffer those fragments and
+deliver each logical message exactly once, even when its parts arrive out of
+order:
+
+```python
+client = smpplib.client.Client(
+    'example.com', SOMEPORTNUMBER,
+    allow_unknown_opt_params=True,
+    inbound_reassembly=True,
+    # Optional quotas and timing (defaults shown):
+    reassembly_max_groups=100,    # max incomplete messages held at once
+    reassembly_max_bytes=102400,  # max payload bytes buffered in total
+    reassembly_timeout=300,       # seconds before an incomplete message expires
+)
+```
+
+The amount of buffered state is bounded by both quotas at the same time; both
+are released as soon as a message group ends (completed, invalidated or
+expired). Fragment groups are isolated by the full source address, destination
+address and message reference, so fragments from different senders can never
+be mixed. The reassembled PDU is delivered with the concatenated payload in
+`short_message`, the UDHI bit cleared from `esm_class`, and `reassembled` set
+to `True`. Plain, unfragmented messages keep their previous behaviour.
+
+Each failure mode has its own exception under `smpplib.exceptions`:
+
+* `MalformedUDHError` — a PDU flagged UDHI carries an unparseable concat header;
+* `ReassemblyConflictError` — a repeated part number arrives with different
+  content, or fragments disagree on the number of parts;
+* `ReassemblyTimeoutError` — not all fragments arrived before the deadline;
+* `ReassemblyQuotaExceeded` — storing a fragment would exceed a quota.
+
+By default these errors are raised. Register a handler if you prefer to log
+them instead (the offending `deliver_sm` is always acknowledged regardless):
+
+```python
+client.set_reassembly_error_handler(lambda error: logger.warning('%s', error))
+```
+
+Expired messages are reported automatically when the next PDU is processed. On
+an idle connection call `client.expire_reassembly_buffers()` explicitly to run
+the same sweep without waiting for traffic. Set `reassembly_timeout=None` to
+keep incomplete messages indefinitely.
+

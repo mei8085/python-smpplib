@@ -26,6 +26,7 @@ import struct
 import warnings
 
 from smpplib import consts, exceptions, smpp
+from smpplib.reassembly import InboundReassembler
 
 
 class SimpleSequenceGenerator(object):
@@ -69,6 +70,10 @@ class Client(object):
         logger_name=None,
         ssl_context=None,
         allow_unknown_opt_params=None,
+        inbound_reassembly=False,
+        reassembly_max_groups=100,
+        reassembly_max_bytes=102400,
+        reassembly_timeout=300,
     ):
         self.host = host
         self.port = int(port)
@@ -91,6 +96,15 @@ class Client(object):
         else:
             self.allow_unknown_opt_params = allow_unknown_opt_params
 
+        self.inbound_reassembly = inbound_reassembly
+        if inbound_reassembly:
+            self.reassembler = InboundReassembler(
+                max_groups=reassembly_max_groups,
+                max_bytes=reassembly_max_bytes,
+                reassembly_timeout=reassembly_timeout,
+            )
+        else:
+            self.reassembler = None
 
         self._socket = None
 
@@ -279,12 +293,64 @@ class Client(object):
 
     def _message_received(self, pdu):
         """Handler for received message event"""
-        status = self.message_received_handler(pdu=pdu)
+        deliver_pdu = pdu
+        if self.reassembler is not None:
+            # Report groups whose deadline passed while no PDU was read.
+            self._sweep_reassembly_buffers()
+            try:
+                deliver_pdu = self.reassembler.process(pdu)
+            except exceptions.ReassemblyError as e:
+                self._reassembly_error(e)
+                self._send_deliver_sm_resp(pdu)
+                return
+            if deliver_pdu is None:
+                # Fragment buffered, no logical message is complete yet. The
+                # SMSC still expects an acknowledgement for this PDU.
+                self._send_deliver_sm_resp(pdu)
+                return
+
+        status = self.message_received_handler(pdu=deliver_pdu)
         if status is None:
             status = consts.SMPP_ESME_ROK
+        self._send_deliver_sm_resp(pdu, status)
+
+    def _send_deliver_sm_resp(self, pdu, status=consts.SMPP_ESME_ROK):
+        """Acknowledge a deliver_sm PDU with the given status"""
         dsmr = smpp.make_pdu('deliver_sm_resp', client=self, status=status)
         dsmr.sequence = pdu.sequence
         self.send_pdu(dsmr)
+
+    def _sweep_reassembly_buffers(self):
+        """Drop expired partial messages and report each of them"""
+        for expired in self.reassembler.sweep():
+            self._reassembly_error(self._reassembly_timeout_error(expired))
+
+    def _reassembly_timeout_error(self, expired):
+        return exceptions.ReassemblyTimeoutError(
+            'Incomplete message expired after %ss: %d of %d parts received, %r'
+            % (self.reassembler.reassembly_timeout,
+               len(expired.parts), expired.total_parts, expired.key))
+
+    def expire_reassembly_buffers(self):
+        """Expire and report partial messages whose deadline has passed.
+
+        Normally called automatically on every inbound PDU; call it explicitly
+        when the connection is idle and expired messages must be reported
+        without waiting for the next PDU.
+
+        Returns the list of ``ExpiredMessage`` objects that were removed.
+        Does nothing when inbound reassembly is disabled.
+        """
+        if self.reassembler is None:
+            return []
+        expired = self.reassembler.sweep()
+        for item in expired:
+            self._reassembly_error(self._reassembly_timeout_error(item))
+        return expired
+
+    def _reassembly_error(self, error):
+        """Hand a reassembly failure to the configured error handler"""
+        self.reassembly_error_handler(error=error)
 
     def _enquire_link_received(self, pdu):
         """Response to enquire_link"""
@@ -312,6 +378,16 @@ class Client(object):
         """Set new function to handle PDUs with an error status"""
         self.error_pdu_handler = func
 
+    def set_reassembly_error_handler(self, func):
+        """Set new function to handle inbound message reassembly failures
+
+        The function receives the raised
+        :class:`smpplib.exceptions.ReassemblyError` as its ``error`` keyword
+        argument. Without a custom handler the error is raised, which aborts
+        processing of the current PDU (the SMSC is expected to retry).
+        """
+        self.reassembly_error_handler = func
+
     def message_received_handler(self, pdu, **kwargs):
         """Custom handler to process received message. May be overridden"""
         self.logger.warning('Message received handler (Override me)')
@@ -334,6 +410,10 @@ class Client(object):
             consts.DESCRIPTIONS.get(pdu.status, 'Unknown status')),
             int(pdu.status),
         )
+
+    def reassembly_error_handler(self, error, **kwargs):
+        """Custom handler to process reassembly failures. May be overridden"""
+        raise error
 
     def read_once(self, ignore_error_codes=None, auto_send_enquire_link=True):
         """Read a PDU and act"""

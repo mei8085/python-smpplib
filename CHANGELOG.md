@@ -1,3 +1,17 @@
+### Unreleased
+
+* New: optional reassembly of inbound concatenated (UDH) messages. Enable with
+  `Client(inbound_reassembly=True)`. Fragments arriving in any order are
+  delivered as a single message exactly once, fragment groups of different
+  senders are isolated, and buffered state is bounded by caller-configured
+  group and byte quotas that are released when each group ends. Malformed
+  headers, conflicting duplicate fragments and expired incomplete messages
+  each raise a dedicated `ReassemblyError` subclass
+  (`MalformedUDHError`, `ReassemblyConflictError`, `ReassemblyTimeoutError`,
+  `ReassemblyQuotaExceeded`) and can be routed to a custom
+  `reassembly_error_handler`. Unfragmented messages and the legacy
+  one-PDU-per-fragment behaviour are unchanged.
+
 ### `2.2.1`
 
 * Fix: split message detection #182 #184 (@fpalamour)
